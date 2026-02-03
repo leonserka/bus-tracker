@@ -1,0 +1,654 @@
+var map = L.map('map').setView([43.515, 16.45], 13);  // postavljanje početnog pogleda na mapu
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '© OpenStreetMap'
+}).addTo(map);
+
+const MOVE_THRESHOLD_METERS = 5; // Koliko  se bus mora maknut da ga smatramo u kretanju
+const MOVING_HOLD_MS = 60000; // Ako se nije pomakao 60s, označimo ga kao “stopped”
+
+var markers = {};
+
+let activeRouteLayer = null;
+let activeStopMarkers = [];
+let lastClickedLineNum = null;
+let activeBusId = null;
+
+const lastVariantByLine = {};
+const HYSTERESIS_METERS = 120;
+
+let activeRouteStops = null;
+let activeRouteLine = null;
+
+const MAX_DIST_TO_ROUTE_METERS = 250;
+
+let activeScheduleStops = null;
+let activeScheduleId = null;
+
+function clearRoute() { // zatvori prikaz rute ( kliknemo linija 5 pa onda negdje drugo )
+    if (activeRouteLayer) {
+        map.removeLayer(activeRouteLayer);
+        activeRouteLayer = null;
+    }
+    activeStopMarkers.forEach(m => map.removeLayer(m));
+    activeStopMarkers = []; // spremaju se stanice a kad zatvorimo očistimo markere stanica
+
+    activeRouteStops = null;
+    activeRouteLine = null;
+
+    activeScheduleStops = null;
+    activeScheduleId = null;
+}
+
+function angleDiff(a, b) { // razlika između dva kuta u stupnjevima (0-360) ZA ikonicu smjera busa
+    let d = Math.abs(a - b) % 360;
+    return d > 180 ? 360 - d : d;
+}
+
+function findNearestStopIndex(stopsOrdered, busLatLng) { //funkcija za pronalaženje najbliže stanice prima listu stanica i lokaciju busa
+    let bestIdx = -1;
+    let bestDist = Infinity;
+
+    stopsOrdered.forEach((s, i) => {
+        if (s.lat == null || s.lng == null) return;
+        const d = busLatLng.distanceTo(L.latLng(s.lat, s.lng));
+        if (d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+        }
+    });
+
+    return bestIdx;
+}
+
+function calculateBearing(from, to) { // izračunavanje smjera između dvije koordinate
+    const lat1 = from.lat * Math.PI / 180;
+    const lat2 = to.lat * Math.PI / 180;
+    const dLng = (to.lng - from.lng) * Math.PI / 180;
+
+    const y = Math.sin(dLng) * Math.cos(lat2);
+    const x = Math.cos(lat1) * Math.sin(lat2) -
+        Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
+
+    let brng = Math.atan2(y, x) * 180 / Math.PI;
+    return (brng + 360) % 360;
+}//sa prijasnjom funmkc angleDiff koristi se za smooth rotaciju
+
+function setMarkerHeading(marker, bearingDeg) { //rotira ikonu autobusa na mapi tako da pokazuje smjer kretanja
+    const el = marker.getElement();
+    if (!el) return;
+    const arrow = el.querySelector('.bus-arrow');
+    if (!arrow) return;
+    arrow.style.transform = `rotate(${bearingDeg}deg)`;
+}
+
+function lockPopupInnerScroll(popup) { // onemogućava scrollanje mape kad je scrollamo unutar popup-a
+    if (!popup) return; //ako ne postoji onda prestani
+    const el = popup.getElement();
+    if (!el) return;
+    L.DomEvent.disableClickPropagation(el); // onemogućava klikove da prolaze kroz popup
+    L.DomEvent.disableScrollPropagation(el); // onemogućava scrollanje da prolazi kroz popup
+    const boxes = el.querySelectorAll(".route-info");
+    boxes.forEach(box => {
+        box.addEventListener("wheel", (e) => e.stopPropagation(), { passive: true });
+        box.addEventListener("touchmove", (e) => e.stopPropagation(), { passive: true });
+    }); // prilikom scrollanja sadržaja u popup-u ne pomiče cijela mapa
+}
+
+function buildPopupContent(lineNum, lineName, gbr, reg) { //gradi sadržaj popup-a za svaki bus
+    const safeLine = String(lineNum ?? "").trim();
+    const safeId = String(gbr).trim();
+
+    //HTML PRIKAZ U POPUP-U
+    return `
+        <div class="popup-center">
+            <h3 class="popup-title">Line ${safeLine}</h3>
+            <small>${lineName ?? ""}</small><br>
+            <hr class="popup-hr">
+            <b>Garage number:</b> ${gbr ?? ""}<br>
+            <b>Registration:</b> ${reg ?? ""}<br><br>
+
+            <button class="popup-btn" onclick="showRouteAuto('${safeId}', '${safeLine}')">🗺 View route</button>
+
+            <details class="route-details" open>
+                <summary>🕒 When is bus on each station</summary>
+                <div id="route-info-${safeId}" class="route-info">
+                    Click <b>View route</b> to see route info.
+                </div>
+            </details>
+        </div>
+    `;
+}
+
+async function fetchStops(lineNum, variant) {
+    // Funkcija ide na backend i dohvaća stanice za određenu liniju i varijantu,
+    // te ih vraća sortirane po redoslijedu na ruti
+    try {
+        const safeLine = encodeURIComponent(String(lineNum).trim());
+        const safeVar = encodeURIComponent(String(variant).trim());
+
+        // GET request prema API-ju koji vraća stanice za zadanu liniju i varijantu
+        const res = await fetch(`/api/lines/${safeLine}/route?variant=${safeVar}`);
+        if (!res.ok) return [];
+
+        // Parsiranje JSON odgovora u JavaScript objekt
+        const stops = await res.json();
+
+        // Sortiranje stanica po rednom broju na ruti
+        return (stops ?? []).slice().sort(
+            (a, b) => (a.orderNumber ?? 0) - (b.orderNumber ?? 0)
+        );
+    } catch (err) {
+        console.warn("fetchStops failed:", lineNum, variant, err);
+        return [];
+    }
+}
+
+
+async function fetchActiveScheduleId(lineNum, variant, progressMin) { //funkcija za dohvaćanje aktivnog rasporeda
+    try {
+        const res = await fetch(`/api/live/active-schedule`, {
+            method: "POST", // POST request prema API-ju za dohvaćanje aktivnog rasporeda
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ // tijelo zahtjeva s podacima odgovara ActiveScheduleRequestDTO-u na backendu
+                lineNumber: String(lineNum).trim(),
+                variant: String(variant).trim(),
+                progressMin: Number(progressMin)
+            })
+        });
+
+        if (!res.ok) {
+            console.warn("active-schedule not ok:", res.status);
+            return null;
+        }
+
+        const data = await res.json();
+        return data?.scheduleId ?? null;
+    } catch (e) {
+        console.warn("fetchActiveScheduleId failed:", e);
+        return null;
+    }
+} //šalje podatke o liniji i trenutnom progresu autobusa backendu
+  //i dobije natrag ID aktivnog rasporeda (scheduleId)
+
+
+async function fetchScheduleStops(scheduleId) { //funkcija za dohvaćanje stanica iz određenog rasporeda nakon što dobijemo scheduleId
+    try {
+        const res = await fetch(`/api/live/schedules/${encodeURIComponent(String(scheduleId))}/stops`); // GET request prema API-ju za dohvaćanje stanica rasporeda
+        if (!res.ok) return [];
+        const stops = await res.json();
+        return (stops ?? []).slice().sort((a, b) => (a.stopSequence ?? 0) - (b.stopSequence ?? 0));
+    } catch (e) {
+        console.warn("fetchScheduleStops failed:", e);
+        return [];
+    }
+}
+
+function toHHMM(timeStr) { // pretvara vremenski string u format HH:MM
+    if (!timeStr) return null;
+    return String(timeStr).slice(0, 5);
+}
+
+function minDistanceToStopsMeters(stopsOrdered, busLatLng) { //računa minimalnu udaljenost od busa do najbliže stanice u metrima
+    let best = Infinity;
+    for (const s of stopsOrdered) {
+        if (s.lat == null || s.lng == null) continue;
+        const d = busLatLng.distanceTo(L.latLng(s.lat, s.lng));
+        if (d < best) best = d;
+    }
+    return best;
+}
+
+function metersPerDegLat() { return 111320; }
+function metersPerDegLng(lat) { return 111320 * Math.cos(lat * Math.PI / 180); }
+
+function toXY(lat, lng, refLat) { // pretvara geografske koordinate u metričke koordinate X,Y
+    return { x: lng * metersPerDegLng(refLat), y: lat * metersPerDegLat() };
+}
+
+function pointToSegmentDistAndT(pLat, pLng, aLat, aLng, bLat, bLng) {
+    // Koliko je bus blizu linije rute i je li bliže početku ili kraju tog dijela
+    const refLat = (aLat + bLat) / 2;
+
+    const P = toXY(pLat, pLng, refLat); //trenutna pozicija busa
+    const A = toXY(aLat, aLng, refLat); //početak segmenta rute
+    const B = toXY(bLat, bLng, refLat); //kraj segmenta rute
+
+    const ABx = B.x - A.x, ABy = B.y - A.y; // smjer segmenta rute
+    const APx = P.x - A.x, APy = P.y - A.y; //pozicija busa u odnosu na početak segmenta
+
+    const ab2 = ABx * ABx + ABy * ABy;
+    if (ab2 === 0) {
+        const dx = P.x - A.x, dy = P.y - A.y;
+        return { distMeters: Math.sqrt(dx * dx + dy * dy), t: 0 };
+    }
+
+    let t = (APx * ABx + APy * ABy) / ab2; // t govori gdje se bus nalazi između A i B
+                                           // t=0 znači na A, t=1 znači na B, između 0 i 1 znači negdje između A i B
+    t = Math.max(0, Math.min(1, t));
+
+    const Cx = A.x + t * ABx;
+    const Cy = A.y + t * ABy;
+
+    const dx = P.x - Cx, dy = P.y - Cy;
+    return { distMeters: Math.sqrt(dx * dx + dy * dy), t };
+}
+
+function estimateProgressMinutesFromStart(orderedStops, busLatLng) {
+    //gdje se bus nalazi na ruti u smislu minuta od početka rute
+    if (!orderedStops || orderedStops.length < 2) return null;
+
+    let best = { idx: -1, dist: Infinity, t: 0 };//najblizi segment rute idx=indeks segmenta, dist=udaljenost od segmenta, t=pozicija na segmentu
+
+    for (let i = 0; i < orderedStops.length - 1; i++) { // prolazimo kroz sve segmente rute
+        const a = orderedStops[i];
+        const b = orderedStops[i + 1];
+        if ([a.lat, a.lng, b.lat, b.lng].some(v => v == null)) continue;
+
+        const r = pointToSegmentDistAndT( //računamo udaljenost busa do segmenta rute
+            busLatLng.lat, busLatLng.lng,
+            a.lat, a.lng,
+            b.lat, b.lng
+        );
+
+        if (r.distMeters < best.dist) {
+            best = { idx: i, dist: r.distMeters, t: r.t };
+        }
+    }
+
+    if (best.idx < 0) return null;
+
+    const aMin = Number(orderedStops[best.idx]?.minutesFromStart);
+    const bMin = Number(orderedStops[best.idx + 1]?.minutesFromStart);
+    if (!Number.isFinite(aMin) || !Number.isFinite(bMin)) return null;
+
+    const progressMin = aMin + best.t * (bMin - aMin);
+
+    return { progressMin, segIdx: best.idx, distMeters: best.dist };
+}
+
+function pad2(n) { return String(n).padStart(2, "0"); }//dodaje vodeću nulu brojevima manjim od 10
+
+function formatHHMM(dateObj) { //formatira Date objekt u HH:MM format koristi pad2 funkciju
+    return `${pad2(dateObj.getHours())}:${pad2(dateObj.getMinutes())}`;
+}
+
+function renderRouteInfo(orderedStops, busId, nearestIdx, etaBase, scheduleStops) {
+    //pronalazi HTML element za prikaz informacija o ruti u popup-u busa
+    const box = document.getElementById(`route-info-${String(busId).trim()}`);
+    if (!box) return;
+
+    if (!orderedStops || !orderedStops.length) {
+        box.innerHTML = `<div class="route-info-empty">Nema stanica za rutu.</div>`;
+        return;
+    }
+
+    const timeByStationId = {}; //mapa za brzo pronalaženje vremena po ID-u stanice
+    if (Array.isArray(scheduleStops)) {
+        scheduleStops.forEach(ss => {
+            if (ss && ss.stationId != null) timeByStationId[String(ss.stationId)] = ss;
+        });
+    }
+
+    box.innerHTML = orderedStops.map((s, i) => { //generira HTML za svaku stanicu na ruti
+        const isPassed = nearestIdx >= 0 && i <= nearestIdx;
+        const isNext = nearestIdx >= 0 && i === nearestIdx + 1;
+        const cls = isNext ? "next" : (isPassed ? "passed" : "future");
+        //označimo gdje je bus već bio, gdje ide sljedeće i što ga čeka
+
+        let timeTxt = `<span class="route-stop-time route-stop-time-empty">--:--</span>`;
+
+        const sid = (s.stationId != null) ? String(s.stationId) : null;
+        const ss = sid ? timeByStationId[sid] : null;
+
+        if (ss && ss.time) {
+            const hhmm = toHHMM(ss.time) ?? "--:--";
+            const nd = ss.nextDay ? " (+1)" : "";
+            timeTxt = `<span class="route-stop-time">${hhmm}${nd}</span>`;
+        }
+        else {  //ako nemamo raspored, pokušajmo izračunati ETA pomocu etaBase i minutesFromStart
+            const mm = Number(s.minutesFromStart);
+            if (etaBase && Number.isFinite(mm)) {
+                const eta = new Date(etaBase.getTime() + mm * 60000);
+                timeTxt = `<span class="route-stop-time">${formatHHMM(eta)}</span>`;
+            }
+        }
+
+        const name = s.name ?? "Stanica";
+        const num = (s.orderNumber != null) ? s.orderNumber : (i + 1);
+
+        return `
+            <div class="route-stop ${cls}">
+                <span class="route-stop-idx">${num}.</span>
+                <span class="route-stop-name">${name}</span>
+                ${timeTxt}
+            </div>
+        `;
+    }).join("");
+}
+
+function renderRouteOnMap(orderedStops, lineNum) { // prikazuje rutu na mapi
+    clearRoute();
+
+    activeRouteStops = orderedStops;
+    activeRouteLine = String(lineNum).trim();
+
+    const coords = orderedStops
+        .filter(s => s.lat != null && s.lng != null)
+        .map(s => [s.lat, s.lng]);
+
+    if (!coords.length) {
+        alert("Ruta nema koordinate za liniju " + lineNum);
+        return;
+    }
+
+    activeRouteLayer = L.polyline(coords).addTo(map);
+    map.fitBounds(activeRouteLayer.getBounds(), { padding: [30, 30] });
+
+    refreshActiveRouteProgress();
+}
+
+function refreshActiveRouteProgress() { // osvježava prikaz napretka rute na mapi
+    if (!activeRouteStops || !activeRouteLine || !activeBusId) return;
+
+    activeStopMarkers.forEach(m => map.removeLayer(m));
+    activeStopMarkers = [];
+
+    const busMarker = markers[activeBusId];//dohvaća marker busa koji je trenutno aktivan za tu liniju
+
+    let nearestIdx = -1;
+    let etaBase = null;
+
+    if (busMarker) {
+        const busLatLng = busMarker.getLatLng();
+        const prog = estimateProgressMinutesFromStart(activeRouteStops, busLatLng);
+
+        if (prog && prog.distMeters <= MAX_DIST_TO_ROUTE_METERS) {
+            nearestIdx = prog.segIdx;
+            etaBase = new Date(Date.now() - prog.progressMin * 60000);
+        } else {
+            nearestIdx = findNearestStopIndex(activeRouteStops, busLatLng);
+            etaBase = null;
+        }
+    }
+
+    renderRouteInfo(activeRouteStops, activeBusId, nearestIdx, etaBase, activeScheduleStops);
+
+    activeRouteStops.forEach((s, i) => {
+        if (s.lat == null || s.lng == null) return;
+
+        const isPassed = nearestIdx >= 0 && i <= nearestIdx;
+        const isNext = nearestIdx >= 0 && i === nearestIdx + 1;
+
+        const color = isNext ? "#f1c40f" : (isPassed ? "#2d3436" : "#2980b9");
+
+        const marker = L.circleMarker([s.lat, s.lng], {
+            radius: 7,
+            weight: 2,
+            opacity: 1,
+            fillOpacity: 0.9,
+            color: color,
+            fillColor: color
+        }).addTo(map);
+
+        marker.bindTooltip(`${s.orderNumber}. ${s.name}`, { permanent: false });
+        activeStopMarkers.push(marker);
+    });
+}
+
+window.showRoute = async function (busId, lineNum, variant = "A") { //prikazuje rutu za određeni bus i liniju s odabranom varijantom
+    try {
+        lineNum = String(lineNum).trim();
+        busId = String(busId).trim();
+        variant = (variant === "B") ? "B" : "A"; //default je A varijanta
+
+        lastClickedLineNum = lineNum;
+        activeBusId = busId;
+
+        activeScheduleStops = null;
+        activeScheduleId = null;
+
+        const orderedStops = await fetchStops(lineNum, variant); //dohvaća stanice za zadanu liniju i varijantu
+        if (!orderedStops.length) {
+            alert(`No route ${variant} for line ${lineNum}`);
+            return;
+        }
+
+        lastVariantByLine[lineNum] = variant;
+        renderRouteOnMap(orderedStops, lineNum);
+    } catch (e) {
+        console.error(e);
+        alert("Error displaying the route.");
+    }
+};
+
+window.showRouteAuto = async function (busId, lineNum) {
+//automatski odabire najbolju varijantu rute za prikaz na temelju lokacije busa
+    try {
+        lineNum = String(lineNum).trim();
+        busId = String(busId).trim();
+
+        lastClickedLineNum = lineNum;
+        activeBusId = busId;
+
+        const busMarker = markers[busId];
+        if (!busMarker) {
+            return window.showRoute(busId, lineNum, "A");
+        }
+
+        const busLatLng = busMarker.getLatLng();
+
+        const results = await Promise.allSettled([ //dohvaća stanice za obje varijante rute paralelno
+            fetchStops(lineNum, "A"), //ako jedna varijanta ne uspije, druga će se i dalje koristiti
+            fetchStops(lineNum, "B")
+        ]);
+
+        const aStops = (results[0].status === "fulfilled") ? results[0].value : [];
+        const bStops = (results[1].status === "fulfilled") ? results[1].value : [];
+
+        if (!bStops.length && aStops.length) return window.showRoute(busId, lineNum, "A");
+        if (!aStops.length && bStops.length) return window.showRoute(busId, lineNum, "B");
+        //ako samo A postoji → A, ako samo B postoji → B
+        if (!aStops.length && !bStops.length) {
+            alert("No route for this line " + lineNum);
+            return;
+        }
+
+        const progA = estimateProgressMinutesFromStart(aStops, busLatLng);
+        const progB = estimateProgressMinutesFromStart(bStops, busLatLng);
+
+        const distA = progA ? progA.distMeters : minDistanceToStopsMeters(aStops, busLatLng);
+        const distB = progB ? progB.distMeters : minDistanceToStopsMeters(bStops, busLatLng);
+
+        let scoreA = distA;
+        let scoreB = distB;
+
+        if (busMarker && typeof busMarker._heading === 'number' && busMarker._heading !== null) {
+        //smjer kretanja busa koristi se za laksi odabir A/B varijante
+            const busHeading = busMarker._heading;
+
+            if (progA && aStops[progA.segIdx] && aStops[progA.segIdx + 1]) {
+                const bearingA = calculateBearing(aStops[progA.segIdx], aStops[progA.segIdx + 1]);
+                const diffA = angleDiff(busHeading, bearingA);
+                if (diffA > 90) scoreA += 1000;
+                else scoreA += diffA;
+            }
+
+            if (progB && bStops[progB.segIdx] && bStops[progB.segIdx + 1]) {
+                const bearingB = calculateBearing(bStops[progB.segIdx], bStops[progB.segIdx + 1]);
+                const diffB = angleDiff(busHeading, bearingB);
+                if (diffB > 90) scoreB += 1000;
+                else scoreB += diffB;
+            }
+        }
+
+        let chosen = (scoreA <= scoreB) ? "A" : "B";
+
+        const prev = lastVariantByLine[lineNum];//ako su A i B jako slični, ostani na prethodnom izboru
+        if (prev && Math.abs(scoreA - scoreB) < HYSTERESIS_METERS) {
+            chosen = prev;
+        }
+
+        lastVariantByLine[lineNum] = chosen;
+        const chosenStops = (chosen === "A") ? aStops : bStops;
+        renderRouteOnMap(chosenStops, lineNum); //prikazuje odabranu rutu na mapi
+
+        activeScheduleStops = null;
+        activeScheduleId = null;
+
+        const progChosen = estimateProgressMinutesFromStart(chosenStops, busLatLng);
+        if (progChosen && progChosen.distMeters <= MAX_DIST_TO_ROUTE_METERS) {
+            const scheduleId = await fetchActiveScheduleId(lineNum, chosen, progChosen.progressMin);
+            if (scheduleId) {
+                activeScheduleId = scheduleId;
+                activeScheduleStops = await fetchScheduleStops(scheduleId);
+                refreshActiveRouteProgress();
+            }
+        }
+
+    } catch (e) {
+        console.error(e);
+        alert("Error with AUTO route.");
+    }
+};
+
+function updateBuses() { //funkcija za ažuriranje pozicija busova na mapi
+    fetch('/api/positions/current') // dohvaća trenutne pozicije busova s backend API-ja
+        .then(res => res.json())
+        .then(data => {
+            const now = Date.now(); ///now za racunanje (jeli bus u pokretu ili ne)
+
+            data.forEach(pos => { // prolazi kroz svaku poziciju busa u dohvaćenim podacima
+                if (!pos || !pos.bus || !pos.bus.busNumber) return;
+
+                const id = pos.bus.busNumber;
+                const reg = pos.bus.registration;
+
+                let displayText = id;
+                let lineName = "Nepoznata";
+                let routeKey = null;
+
+                if (pos.bus.line && pos.bus.line.lineNumber) {
+                //ako je bus povezan s linijom u bazi, marker prikazuje broj linije (5)
+                    routeKey = String(pos.bus.line.lineNumber).trim();
+                    displayText = routeKey;
+                    lineName = pos.bus.line.name ?? "Nepoznata";
+                }
+
+                if (pos.routeShortName && pos.routeShortName.trim() !== "") {
+                //ako routeShortName dode iz prometko api-a line name postaje prometko)
+                    displayText = pos.routeShortName.trim();
+                    if (!routeKey) routeKey = displayText;
+                    lineName = "Prometko";
+                }
+
+                if (!routeKey) routeKey = displayText;
+
+                const newLatLng = L.latLng(pos.gpsLat, pos.gpsLng);
+
+                if (markers[id]) { //ako marker već postoji, ažurira njegovu poziciju i smjer
+                    const marker = markers[id];
+                    const oldLatLng = marker.getLatLng();
+                    const distance = oldLatLng.distanceTo(newLatLng);
+
+                    marker.setLatLng(newLatLng);
+
+                    if (!marker.lastMoveTime) marker.lastMoveTime = now;
+                    if (marker._isMoving === undefined) marker._isMoving = true;
+
+                    if (distance > MOVE_THRESHOLD_METERS) {  //ako se marker pomaknuo dovoljno daleko ažuriraj vrijeme posljednjeg pomaka i smjer
+                        marker.lastMoveTime = now;
+                        marker._heading = calculateBearing(oldLatLng, newLatLng);
+                        setMarkerHeading(marker, marker._heading);
+                    }
+
+                    const isActive = (now - marker.lastMoveTime) < MOVING_HOLD_MS;
+
+                    if (marker._isMoving !== isActive) { //ako se stanje kretanja promijenilo, ažuriraj stil markera
+                        marker._isMoving = isActive;
+                        updateMarkerStyle(marker, displayText, isActive);
+
+                        if (marker._heading !== undefined && marker._heading !== null) {
+                            setMarkerHeading(marker, marker._heading);
+                        }
+                    } else {
+                        updateMarkerText(marker, displayText);
+                    }
+
+                    const popup = marker.getPopup();
+                    const isOpen = (popup && marker.isPopupOpen && marker.isPopupOpen());
+                    if (!isOpen) {
+                        marker.setPopupContent(buildPopupContent(routeKey, lineName, id, reg));
+                    }
+
+                } else { //ako marker ne postoji, stvara novi marker na mapi
+                    const icon = L.divIcon({
+                        className: 'custom-div-icon',
+                        html: `<div class="bus-marker moving">${displayText}<div class="bus-arrow"></div></div>`,
+                        iconSize: [32, 32],
+                        iconAnchor: [16, 16]
+                    });
+
+                    const marker = L.marker(newLatLng, { icon }).addTo(map);
+                    marker.lastMoveTime = now;
+                    marker._isMoving = true;
+                    marker._heading = null;
+
+                    marker.bindPopup(buildPopupContent(routeKey, lineName, id, reg));
+
+                    marker.on("popupopen", (e) => {
+                        lockPopupInnerScroll(e.popup);
+                    });
+
+                    markers[id] = marker;
+                }
+            });
+
+            if (activeRouteLayer && activeRouteStops && activeRouteLine) {
+                refreshActiveRouteProgress();
+            }
+        })
+        .catch(err => console.error("Greška:", err));
+}
+
+function updateMarkerText(marker, text) { //promijeni tekst na markeru autobusa npr 1234 u 5 jer je bus 1234 na liniji 5)
+
+    const el = marker.getElement();
+    if (!el) return;
+    const div = el.querySelector('.bus-marker');
+    if (!div) return;
+
+    if (div.firstChild && div.firstChild.nodeType === Node.TEXT_NODE) {
+        div.firstChild.textContent = text;
+    } else {
+        div.textContent = text;
+        if (!div.querySelector('.bus-arrow')) {
+            const arrow = document.createElement('div');
+            arrow.className = 'bus-arrow';
+            div.appendChild(arrow);
+        }
+    }
+}
+
+function updateMarkerStyle(marker, text, isActive) {
+    const el = marker.getElement();
+    if (!el) return;
+    const div = el.querySelector('.bus-marker');
+    if (!div) return;
+
+    if (div.firstChild && div.firstChild.nodeType === Node.TEXT_NODE) {
+        div.firstChild.textContent = text;
+    } else {
+        div.textContent = text;
+        if (!div.querySelector('.bus-arrow')) {
+            const arrow = document.createElement('div');
+            arrow.className = 'bus-arrow';
+            div.appendChild(arrow);
+        }
+    }
+
+    div.classList.toggle('moving', isActive);
+    div.classList.toggle('stopped', !isActive);
+}
+
+setInterval(updateBuses, 2000); // ažurira pozicije busova svakih 2 sekunde request na API
+updateBuses();

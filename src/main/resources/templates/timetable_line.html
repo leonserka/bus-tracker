@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org" lang="en-GB">
+<head>
+    <title>Line</title>
+    <link rel="stylesheet" th:href="@{/css/user.css}">
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%23667eea'/><text x='50' y='70' font-size='60' text-anchor='middle' font-weight='800' fill='white'>V</text></svg>">
+</head>
+<body>
+
+<div class="page">
+
+    <a href="/timetable" class="back-link">← Back</a>
+
+    <div class="box"
+         id="timetableLinePage"
+         th:attr="data-selected-day=${day},data-line=${line.lineNumber}">
+
+        <h1 class="line-title">
+            Line <span th:text="${line.lineNumber}">37</span>
+        </h1>
+
+        <h3 class="line-name"
+            th:text="${line.lineNumber} + ' – ' + ${line.name}">
+            37 – Split – Kila
+        </h3>
+
+        <form th:action="@{'/favorites/toggle/' + ${line.id}}" method="post">
+            <button class="favorite-btn" type="submit">
+                <span th:text="${isFavorite} ? '★' : '☆'"></span>
+                <span th:text="${isFavorite} ? 'Remove from favorites' : 'Add to favorites'"></span>
+            </button>
+        </form>
+
+        <div class="days">
+            <a th:href="@{'/timetable/' + ${line.id} + '?day=1'}" th:classappend="${day == 1} ? 'active'">Mon</a>
+            <a th:href="@{'/timetable/' + ${line.id} + '?day=2'}" th:classappend="${day == 2} ? 'active'">Tue</a>
+            <a th:href="@{'/timetable/' + ${line.id} + '?day=3'}" th:classappend="${day == 3} ? 'active'">Wed</a>
+            <a th:href="@{'/timetable/' + ${line.id} + '?day=4'}" th:classappend="${day == 4} ? 'active'">Thu</a>
+            <a th:href="@{'/timetable/' + ${line.id} + '?day=5'}" th:classappend="${day == 5} ? 'active'">Fri</a>
+            <a th:href="@{'/timetable/' + ${line.id} + '?day=6'}" th:classappend="${day == 6} ? 'active'">Sat</a>
+            <a th:href="@{'/timetable/' + ${line.id} + '?day=7'}" th:classappend="${day == 7} ? 'active'">Sun</a>
+        </div>
+        <form method="get" class="filter-form">
+            <input type="hidden" name="day" th:value="${day}"/>
+
+            <label>From</label>
+            <input type="time" name="from" th:value="${from}" step="60"/>
+
+            <label>To</label>
+            <input type="time" name="to" th:value="${to}" step="60"/>
+
+            <button type="submit">Filter</button>
+        </form>
+
+        <div th:if="${timeError != null}" class="error-msg">
+            <p th:text="${timeError}"></p>
+        </div>
+
+        <div class="schedule-list">
+            <h3>🕒 Departures</h3>
+
+            <div th:if="${#lists.isEmpty(schedules)}">
+                <p>No departures for this day.</p>
+            </div>
+
+            <div th:each="s : ${schedules}">
+                <a th:href="@{'/timetable/schedule/' + ${s.id}}"
+                   class="schedule-row">
+
+                    <span class="time">
+                        <span th:text="${s.departure}">06:00</span>
+                        →
+                        <span th:text="${s.arrival}">06:45</span>
+
+                        <span class="live-badge"
+                              th:attr="data-dep=${s.departure},data-arr=${s.arrival}">
+                        </span>
+                    </span>
+
+                    <span class="arrow">›</span>
+                </a>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script th:src="@{/js/timetable_line.js}"></script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+package com.bus.bus_tracker.controller;
+
+import com.bus.bus_tracker.entity.BusPositionEntity;
+import com.bus.bus_tracker.repository.BusPositionRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.List;
+
+@RestController
+@RequestMapping("/api/positions")
+@RequiredArgsConstructor
+public class BusPositionRestController {
+
+    private final BusPositionRepository repo;
+
+    @GetMapping("/current") // vraca listu zadnjih trenutnih pozicija svih autobusa i to se prikazuje na mapi/frontendu
+    public List<BusPositionEntity> getCurrentPositions() {
+        return repo.findLatestPerBus();
+    }
+}
